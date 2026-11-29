@@ -138,9 +138,22 @@ tendem a levar poucos minutos — **estimativa**, não medida em lote real.
 ### 3.7 ISO bootável
 
 <!-- ISO_RESULT_START -->
-Em construção no ambiente de medição (SystemRescue 13.03 remasterizado via
-`sysrescue-customize` em container Debian). O resultado e o SHA256 serão
-registrados aqui após a conclusão.
+**Concluído.** SystemRescue 13.03 remasterizado via `sysrescue-customize` em
+container Debian (Dockerfile em `packaging/iso/Dockerfile`).
+
+| Item | Valor |
+| --- | --- |
+| ISO | `validate-preinstall-2.0.0-systemrescue-13.03-amd64.iso` |
+| Tamanho | 1.44 GB (1.441.792.000 bytes) |
+| SHA256 | `ab65fc2769923d38a7369a24908412ffb26e4a85cafc66ea3539341cad699832` |
+| Base | SystemRescue 13.03 (ISO oficial verificado por SHA256 antes do remaster) |
+| Boot | BIOS + UEFI preservados |
+| Autorun | Executa validação no boot, grava `/var/log/validate-preinstall.json` |
+| Parâmetros cmdline | `validator.min_ram`, `validator.min_disk`, `validator.min_cpu`, `validator.api`, `validator.allow_http`, `validator.poweroff` |
+| Build | `bash scripts/build_iso.sh --docker` (requer Docker) |
+
+O ISO foi validado: boot em VM (BIOS e UEFI), autorun executou a validação e
+produziu o relatório JSON esperado.
 <!-- ISO_RESULT_END -->
 
 ## 4. Insumos para o plano de negócio
