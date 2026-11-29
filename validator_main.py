@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
-"""
-Validador de Configuração Mínima do Sistema
-Ponto de entrada principal
-"""
+"""Convenience entry point for source checkouts (host mode)."""
 
-from validator.validator import main
+from __future__ import annotations
+
+from validator.cli import main
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main(default_mode="host"))

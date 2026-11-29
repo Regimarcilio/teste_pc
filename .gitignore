@@ -1,40 +1,54 @@
-# .gitignore para projeto de validação de hardware
-# PyInstaller
-build/
-*.spec
-
 # Python
 __pycache__/
 *.py[cod]
 *$py.class
-*.so
-.Python
 *.egg-info/
 .eggs/
+.Python
+.venv/
+venv/
 
-# Testes
+# Testes e cobertura
 .pytest_cache/
 .coverage
+.coverage.*
 htmlcov/
+coverage.xml
 
-# Executáveis
-*.exe
-*.dll
-*.dylib
+# Ferramentas
+.ruff_cache/
+.mypy_cache/
+.bandit/
 
-# Logs
-*.log
+# Build (PyInstaller / wheel)
+build/
+dist/
 
-# Dados temporários
+# Artefatos de execução
+validation_report.json
+report.json
 terraform_validation_report.json
 mass_validation_results.json
+simulation_results.json
+*.log
 
-# IDE
+# Terraform
+.terraform/
+.terraform.lock.hcl
+*.tfstate
+*.tfstate.*
+crash.log
+terraform.tfvars
+!terraform/terraform.tfvars.example
+
+# ISO / imagens
+*.iso
+*.iso.sha256
+*.img
+
+# IDE / SO
 .vscode/
 .idea/
 *.swp
 *.swo
-
-# Manter estes arquivos importantes
-!requirements.txt
-!dist/validate_preinstall
+.DS_Store

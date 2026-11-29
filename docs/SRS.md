@@ -1,196 +1,191 @@
-# SRS - Validador de Configuração Mínima do Sistema
+# SRS — Especificação de Requisitos de Software
 
-## 1. Introdução
+**Projeto:** Validador de Pré-Instalação
+**Versão:** 2.0.0
+**Data:** 2026-11-29
+**Autor:** Reginaldo Marcilio
 
-### 1.1 Propósito
-Transformar o sistema de benchmark em um **validador de pré-requisitos** que verifica se a máquina atende aos requisitos mínimos antes de instalar/rodar software desenvolvimento.
+## 1. Objetivo
 
-### 1.2 Escopo
-- **IN**: Usuário executa script de validação antes de instalar VS Code, MySQL, navegadores pesados
-- **OUT**: Status de compatibilidade com recomendações de hardware/software
-- **FORA**: Benchmarks de performance, comparações entre máquinas
+Definir os requisitos do validador que decide se uma máquina está apta a
+receber o sistema operacional, antes da instalação, com veredito reproduzível
+e relatório consumível por automação.
 
-### 1.3 Definições
-- **VALIDADOR**: Script que consulta hardware e retorna SUCESSO/ERRO/FALHA
-- **REQUISITO MÍNIMO**: Especificação mínima para software funcionar adequadamente
-- **SCORE**: Nota de 0-100 baseada em capacidade do sistema
+## 2. Escopo
 
----
+### Incluído
 
-## 2. Especificação dos Requisitos
+- Validação local em máquina com SO (modo `host`).
+- Validação em ambiente de resgate, sem SO (modo `baremetal`).
+- Execução remota via SSH orquestrada por Terraform.
+- ISO bootável baseado no SystemRescue.
+- Relatório JSON versionado e códigos de saída estáveis.
+- Bootstrap seguro para download e execução do binário.
 
-### 2.1 Requisitos Funcionais
+### Excluído
 
-| ID | Título | Descrição | Prioridade | Critério de Aceitação |
-|----|--------|-----------|------------|----------------------|
-| RF-001 | Verificar Memória RAM | Detectar RAM e comparar com 8GB mínimo | CRÍTICA | Se RAM < 8GB → ERRO com mensagem clara |
-| RF-002 | Verificar Espaço Disco | Verificar 10GB livres em disco principal | CRÍTICA | Se < 10GB → ERRO |
-| RF-003 | Verificar Arquitetura | Confirmar 64-bit para suporte MySQL/Chrome | MÉDIA | Se 32-bit → ADVERTÊNCIA |
-| RF-004 | Verificar CPU Cores | Mínimo 2 núcleos físicos | MÉDIA | Se < 2 → ADVERTÊNCIA |
-| RF-005 | Verificar SO | Windows 10+/11 ou Linux/macOS recentes | CRÍTICA | SO antigo → ERRO |
-| RF-006 | Verificar Python | Python 3.10+ disponível | CRÍTICA | Se < 3.10 → ERRO |
-| RF-007 | Verificar MySQL Opcional | Detectar MySQL instalado | FLEXÍVEL | Se não encontrado → SUGESTÃO de instalar |
-| RF-008 | Verificar Chrome/VSCode | Detetar IDEs e navegadores | FLEXÍVEL | Listar o que está instalado |
-| RF-009 | Gerar Relatório JSON | Output estruturado para CI/CD | MÉDIA | `validator_output.json` criado |
-| RF-010 | Código de Saída | Return code para scripts | CRÍTICA | 0=OK, 1=ERRO, 2=ADVERTÊNCIA |
+- Instalação do sistema operacional.
+- Configuração de PXE/DHCP/TFTP.
+- Inventário central ou dashboard web.
+- Suporte a ARM, Windows ou macOS no binário publicado.
+- Assinatura digital de binários/ISO (prevista no roadmap).
 
-### 2.2 Requisitos Não-Funcionais
+## 3. Atores
 
-| ID | Categorias | Especificação |
-|----|------------|---------------|
-| RNF-001 | **Performance** | Execução < 5 segundos em hardware mínimo |
-| RNF-002 | **Portabilidade** | Windows 10+, Ubuntu 20.04+, macOS 11+ |
-| RNF-003 | **Usabilidade** | Mensagem clara em até 3 linhas para cada erro |
-| RNF-004 | **Observabilidade** | Log detalhado em modo verboso (`-v`) |
-| RNF-005 | **Manutenibilidade** | Código modular, testável |
+| Ator | Interesse |
+| --- | --- |
+| Técnico de campo | Veredito claro antes de instalar |
+| Operador de laboratório | Validar lote de máquinas em paralelo |
+| Pipeline CI/CD | Exit code e JSON estáveis |
+| Gestor | Métricas para decisão de compra/descarte |
+| Segurança | Supply chain e menor privilégio |
 
----
+## 4. Requisitos funcionais
 
-## 3. Regras de Negócio
+| ID | Requisito | Severidade | Critério de aceite |
+| --- | --- | --- | --- |
+| RF-001 | Detectar RAM e comparar com o mínimo (padrão 8 GB) | Crítica | RAM < mínimo → `valid=false`, exit `1` |
+| RF-002 | Detectar disco: espaço livre (host) ou total (bare-metal), padrão 20 GB | Crítica | Abaixo do mínimo → `valid=false`, exit `1` |
+| RF-003 | Detectar arquitetura de 64 bits | Média | 32-bit → aviso, exit `2` |
+| RF-004 | Detectar núcleos físicos, padrão 2 | Média | Abaixo → aviso, exit `2` |
+| RF-005 | Validar SO no modo host | Crítica | SO fora da matriz → `valid=false` |
+| RF-006 | Validar Python >= 3.10 no modo host | Crítica | Versão menor → `valid=false` |
+| RF-007 | Detectar UEFI no modo bare-metal | Informativa | Ausência não reprova |
+| RF-008 | Detectar software opcional (MySQL, VS Code, navegador) | Informativa | Ausência não altera o veredito |
+| RF-009 | Gerar relatório JSON schema `2.0` | Média | `--save` grava arquivo válido |
+| RF-010 | Retornar exit code `0`/`1`/`2` | Crítica | Contrato estável e documentado |
+| RF-011 | Suportar `--mode auto|host|baremetal` | Média | `auto` resolve sem intervenção |
+| RF-012 | Permitir limites via CLI | Média | `--min-ram`, `--min-disk`, `--min-cpu` |
+| RF-013 | Bootstrap com verificação SHA256 | Crítica | Hash divergente → exit `1`, sem execução |
+| RF-014 | Validação remota via Terraform | Alta | `data.external` retorna JSON plano por host |
+| RF-015 | Gerar ISO bootável com autorun | Alta | ISO inicia BIOS/UEFI e grava relatório |
+| RF-016 | Simulação determinística | Média | Mesma seed → mesmos resultados |
 
-### RN-001 - Decisão por Componente
-```
-SE RAM < 8GB → ERRO (não pode prosseguir)
-SE Disco < 10GB livre → ERRO
-SE SO < Windows 10 ou equivalente → ERRO
-SE Python < 3.10 → ERRO
-SE CPU < 2 núcleos → ADVERTÊNCIA
-SE 32-bit → ADVERTÊNCIA
-CASO CONTRÁRIO → SUCESSO
-```
+## 5. Requisitos não funcionais
 
-### RN-002 - Mensagens Padronizadas
-```
-✓ [OK] RAM: 16GB detectada (mínimo: 8GB)
-✗ [ERRO] Disco: 5GB livre (mínimo: 10GB) - Limpeza requerida
-⚠ [ATENÇÃO] CPU: 2 núcleos (recomendado: 4+)
-```
+| ID | Requisito | Meta | Verificação |
+| --- | --- | --- | --- |
+| RNF-001 | Desempenho local | < 5 s por máquina | Medido: 2,17 s (média, binário) |
+| RNF-002 | Portabilidade | Linux x86_64 (binário); host em Windows/macOS via código | CI 3.10–3.12; teste manual |
+| RNF-003 | Usabilidade | Uma linha de veredito + recomendações | Revisão de saída |
+| RNF-004 | Observabilidade | JSON com `detection_errors` e metadados | Testes de hardware |
+| RNF-005 | Manutenibilidade | Cobertura >= 85%, lint limpo | 94,2% e `ruff` limpo |
+| RNF-006 | Segurança | SHA256 obrigatório, sem `eval`/`source`, SSH sem root | Testes de bootstrap/scripts |
+| RNF-007 | Reprodutibilidade | Schema versionado e simulação por seed | Testes de contrato |
+| RNF-008 | Operação offline | Veredito sem rede | Teste em ambiente isolado |
 
-### RN-003 - Saída em JSON
-```json
-{
-  "status": "ERRO",
-  "score": 35,
-  "timestamp": "2026-06-16T10:30:00",
-  "checks": {
-    "ram": {"pass": false, "value": 4, "required": 8},
-    "disk": {"pass": true, "value": 15, "required": 10},
-    "cpu": {"pass": true, "value": 2, "required": 2}
-  },
-  "recommendations": ["Aumentar RAM para 16GB"]
-}
-```
+## 6. Regras de negócio
 
----
+### RN-001 — Gate crítico
 
-## 4. Tabela de Rastreabilidade
+Qualquer check de severidade `critical` reprovado invalida a máquina,
+independentemente do score ou da quantidade de checks aprovados.
 
-| RF | RN | Teste | Arquivo |
-|----|----|-------|---------|
-| RF-001 | RN-001 | test_ram_check.py | validator/ram.py |
-| RF-002 | RN-001 | test_disk_check.py | validator/disk.py |
-| RF-003 | RN-001 | test_arch_check.py | validator/arch.py |
-| RF-006 | RN-001 | test_python_check.py | validator/env.py |
-| RF-010 | RN-002 | test_exit_code.py | validator/main.py |
+### RN-002 — Mapeamento de severidade
 
----
+| Severidade | `valid` | `status` | Exit |
+| --- | --- | --- | --- |
+| `critical` falhou | `false` | `error` | `1` |
+| `warning` falhou | `true` | `warning` | `2` |
+| `info`/`advisory` falhou | `true` | `success` | `0` |
 
-## 5. Matriz de Decisão Final
+### RN-003 — Score informativo
 
-| RAM | Disco | SO | Python | CPU | Resultado |
-|-----|-------|-----|--------|-----|-----------|
-| ≥8GB | ≥10GB | Válido | ≥3.10 | ≥2 | ✅ SUCESSO |
-| <8GB | - | - | - | - | 🔴 ERRO |
-| - | <10GB | - | - | - | 🔴 ERRO |
-| - | - | Inválido | - | - | 🔴 ERRO |
-| - | - | - | <3.10 | - | 🔴 ERRO |
-| ≥8GB | ≥10GB | Válido | ≥3.10 | <2 | ⚠ ATENÇÃO |
+O score 0–100 é calculado por peso e severidade, mas não participa da decisão.
+Ele existe para tendência e priorização de upgrades.
 
----
+### RN-004 — Limites padrão
 
-## 6. Riscos e Mitigações
+RAM 8 GB, disco 20 GB, CPU 2 núcleos físicos, Python 3.10. Limites são
+configuráveis por CLI e pelo Terraform.
 
-| Risco | Probabilidade | Impacto | Mitigação |
-|-------|--------------|---------|-----------|
-| MySQL não detectado | Média | Baixo | Sugerir instalação opcional |
-| Diferentes comandos Linux | Alta | Médio | Use subprocess com fallback |
-| Permissões insuficientes | Baixa | Alto | Mensagens claras de erro |
+### RN-005 — Decisão por exit code
 
----
+Bootstrap, Terraform e CI decidem exclusivamente pelo exit code. Nenhum
+consumidor deve interpretar texto da saída como verdade.
 
-## 7. Análise de Cenários
+## 7. Casos de uso
 
-### Cenário 1: PC com Hardware Adequado (Nova Máquina)
-**Entrada**: 16GB RAM, 512GB SSD, 8 núcleos, x86_64, UEFI
-**Saída**: SUCESSO - Score: 100/100, "Sistema apto para instalação"
+### UC-01 — Validar máquina com SO
 
-### Cenário 2: PC com Hardware Mínimo
-**Entrada**: 8GB RAM, 20GB SSD, 2 núcleos, x86_64, BIOS
-**Saída**: SUCESSO - Score: 83.3/100, "Sistema apto com recomendações"
-
-### Cenário 3: PC Rejeitado (Hardware Insuficiente)
-**Entrada**: 4GB RAM, 128GB HDD, 2 núcleos, x86_64, BIOS
-**Saída**: REJEITADO - Score: 66.7/100, "RAM insuficiente (4GB/8GB mínimo)"
-
-### Cenário 4: Validação Bare-Metal (sem SO instalado)
-**Entrada**: Sistema bootado via SystemRescueCD/USBDRIVE
-**Saída**: Executa detect_bare_metal() via /proc, /sys, dmidecode
-**Score 0-100** → Decisão de instalação automática via Terraform
-
----
-
-## 8. Arquitetura de Validação Terraform (20 PCs)
-
-### Fluxo de Validação em Massa
-```
-Boot PXE/USB → validate_preinstall → SSH → Terraform → Decisão
+```gherkin
+Dado que a máquina tem SO e Python 3.10+
+Quando executo "validate-preinstall --json"
+Então recebo um JSON schema 2.0
+E o exit code é 0, 1 ou 2 conforme as regras RN-001/RN-002
 ```
 
-### Exit Codes
-| Código | Significado | Ação Terraform |
-|--------|-------------|----------------|
-| 0 | ✅ Sucesso | Instala SO automática |
-| 1 | ❌ Rejeitado | Skip, gera alerta |
-| 2 | ⚠️ Aviso | Instala com recomendações |
+### UC-02 — Validar máquina sem SO
 
-### Saída Terraform
-```bash
-_VALIDATION_SCORE = 100.0
-_VALIDATION_VALID = true
-_VALIDATION_RAM_GB = 16.0
-_VALIDATION_CPU_CORES = 8
-_VALIDATION_DISK_GB = 512.0
-_VALIDATION_ARCH = 'x86_64'
-_VALIDATION_UEFI = true
-_VALIDATION_FAILED_CHECKS = []
+```gherkin
+Dado que a máquina bootou pelo ISO de validação
+Quando o autorun executa o validador em modo baremetal
+Então o relatório é gravado em /var/log/validate-preinstall.json
+E a máquina é reprovada se RAM ou disco estiverem abaixo do mínimo
 ```
 
----
+### UC-03 — Bootstrap seguro
 
-## 9. Próximos Passos
+```gherkin
+Dado um binário publicado com SHA256
+Quando executo o bootstrap com o hash correto
+Então o binário é executado e o exit code é propagado
+Quando executo com hash incorreto
+Então o binário não é executado e o exit code é 1
+```
 
-1. **Fase 1**: ✅ Criar estrutura `validator/` com módulos - CONCLUÍDO
-2. **Fase 2**: ✅ Implementar funções de verificação bare-metal - CONCLUÍDO
-3. **Fase 3**: ✅ Criar CLI com argparse e PyInstaller - CONCLUÍDO
-4. **Fase 4**: ✅ Gerar documentação e templates Terraform - CONCLUÍDO
-5. **Fase 5**: Executar validação real em 20 PCs físicos
-6. **Fase 6**: Configurar PXE boot (DHCP/TFTP) para deploy em massa
-7. **Fase 7**: Validar integração com pipeline de instalação do SO
+### UC-04 — Validação em lote
 
----
+```gherkin
+Dado uma lista de hosts acessíveis por SSH com usuário dedicado
+Quando executo "terraform apply"
+Então cada host recebe o binário verificado
+E o output "validation" contém o resultado por host
+E "install_approved" reflete a política configurada
+```
 
-## 10. Arquivos Entregues
+### UC-05 — Simulação
 
-| Arquivo | Função |
-|---------|--------|
-| `validator/hardware.py` | Detecção bare-metal de hardware |
-| `validator/terraform_integration.py` | Saída compatível Terraform |
-| `dist/validate_preinstall` | Executável standalone (Linux) |
-| `terraform/main.tf` | Template para 20 PCs |
-| `scripts/bootstrap_install.sh` | Script de instalação automática |
-| `tests/test_checker.py` | Testes unitários (10/10 passando) |
+```gherkin
+Dado a seed 42 e 1000 PCs simulados
+Quando executo o simulador duas vezes
+Então os resultados por PC são idênticos
+E a taxa de aprovação é reproduzível
+```
 
----
+## 8. Matriz de rastreabilidade
 
-*Documento atualizado: 2026-11-16*
-*Versão: 1.1 (bare-metal + Terraform)*
+| Requisito | Implementação | Teste |
+| --- | --- | --- |
+| RF-001 | `validator/checks.py`, `validator/hardware.py` | `test_hardware.py`, `test_checks.py` |
+| RF-002 | `validator/checks.py`, `validator/hardware.py` | `test_hardware.py`, `test_edges.py` |
+| RF-003/004 | `validator/checks.py` | `test_checks.py` |
+| RF-005/006 | `validator/checks.py` | `test_checks.py`, `test_edges.py` |
+| RF-007/008 | `validator/checks.py` | `test_checks.py` |
+| RF-009 | `validator/models.py`, `validator/report.py` | `test_report.py` |
+| RF-010 | `validator/rules.py`, `validator/cli.py` | `test_rules.py`, `test_cli.py` |
+| RF-011/012 | `validator/cli.py`, `validator/engine.py` | `test_cli.py`, `test_edges.py` |
+| RF-013 | `scripts/bootstrap_install.sh` | `test_bootstrap.py` |
+| RF-014 | `terraform/`, `scripts/remote_validate.sh` | `test_terraform.py`, `test_scripts.py` |
+| RF-015 | `packaging/sysrescue/`, `scripts/build_iso.sh` | `test_packaging.py` |
+| RF-016 | `scripts/simulate_validation.py` | `test_scripts.py` |
+
+## 9. Riscos
+
+| Risco | Impacto | Mitigação |
+| --- | --- | --- |
+| Falso positivo por detecção incompleta | Instalar em máquina inadequada | Gate crítico + `detection_errors` + fallbacks |
+| Falso negativo por limite rígido | Descartar máquina apta | Limites configuráveis e política de avisos |
+| Supply chain do binário | Execução de código malicioso | SHA256 obrigatório e HTTPS |
+| SSH em host errado | Validação inválida | Host key verificável e inventário explícito |
+| SystemRescue desatualizado | Falha de boot/hardware novo | Versão fixada, hash e checklist de atualização |
+| glibc incompatível | Binário não executa | Build na distro mais antiga suportada |
+
+## 10. Roadmap
+
+1. Piloto com 20 máquinas físicas e medição de falsos positivos/negativos.
+2. Assinatura do binário e do ISO (cosign/minisign).
+3. Build para Windows e ARM.
+4. PXE automatizado com o mesmo autorun.
+5. Dashboard/API de inventário com histórico.
+6. Suporte comercial e SLA (a definir no plano de negócio).

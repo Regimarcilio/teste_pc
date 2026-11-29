@@ -1,10 +1,7 @@
-"""
-Validador de Configuração Mínima do Sistema
-Verifica pré-requisitos antes da instalação de software
-"""
+"""Pre-install hardware/software validator."""
 
-from .checker import SystemChecker
-from .validator import SystemValidator
+from .engine import run_validation
+from .models import CheckResult, ValidationReport
+from .version import __version__
 
-__version__ = "1.0.0"
-__all__ = ["SystemChecker", "SystemValidator"]
+__all__ = ["CheckResult", "ValidationReport", "__version__", "run_validation"]

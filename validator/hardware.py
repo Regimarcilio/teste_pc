@@ -1,248 +1,383 @@
-"""
-Hardware Checkers - Validação sem sistema operacional completo
-Funciona com SystemRescueCD, Ubuntu Netboot ou em executáveis estáticos
+"""Bare-metal hardware detection.
+
+The detector is intentionally dependency-free: it only reads ``/proc`` and
+``/sys`` and, when available and permitted, calls ``dmidecode``/``lscpu``.
+Every method is injectable (``proc_root``, ``sysfs_root``, ``runner``) so the
+logic can be tested without real hardware.
+
+Important fixes compared to v1:
+
+* RAM detection no longer returns early with ``0.0`` when sysfs is incomplete;
+  it falls back to ``/proc/meminfo`` and then to ``dmidecode``.
+* Disk detection covers NVMe, virtio, Xen and eMMC devices, not only ``sd*``.
+* UEFI is detected from ``/sys/firmware/efi`` first, which is reliable even
+  without root.
 """
 
+from __future__ import annotations
+
+import contextlib
 import os
-import sys
 import platform
+import re
 import subprocess
+from collections.abc import Callable
+from dataclasses import dataclass, field
 from pathlib import Path
-from dataclasses import dataclass
-from typing import Optional
+from typing import Any
+
+Runner = Callable[[list[str]], "subprocess.CompletedProcess[str] | None"]
+
+_BLOCK_DEVICE_RE = re.compile(r"^(?:sd[a-z]+|nvme\d+n\d+|vd[a-z]+|xvd[a-z]+|mmcblk\d+)$")
+_SIZE_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(MB|GB|TB)", re.IGNORECASE)
+
+
+@dataclass
+class DiskInfo:
+    device: str
+    size_gb: float
+    rotational: bool | None
+    model: str = "unknown"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "device": self.device,
+            "size_gb": self.size_gb,
+            "rotational": self.rotational,
+            "model": self.model,
+        }
 
 
 @dataclass
 class HardwareSpec:
-    """Especificações mínimas detectadas"""
     ram_gb: float
+    ram_source: str
     cpu_cores: int
+    cpu_logical: int
     cpu_model: str
     disk_gb: float
     disk_type: str
+    disks: list[DiskInfo]
     architecture: str
     bios_vendor: str
     bios_version: str
     uefi: bool
+    errors: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "ram_gb": self.ram_gb,
+            "ram_source": self.ram_source,
+            "cpu_cores": self.cpu_cores,
+            "cpu_logical": self.cpu_logical,
+            "cpu_model": self.cpu_model,
+            "disk_gb": self.disk_gb,
+            "disk_type": self.disk_type,
+            "disks": [disk.to_dict() for disk in self.disks],
+            "architecture": self.architecture,
+            "bios_vendor": self.bios_vendor,
+            "bios_version": self.bios_version,
+            "uefi": self.uefi,
+            "errors": self.errors,
+        }
 
 
-def detect_bare_metal() -> HardwareSpec:
-    """Detecta hardware sem depender de SO instalado"""
-    
-    ram_gb = _detect_ram_bare_metal()
-    cpu_cores, cpu_model = _detect_cpu_bare_metal()
-    disk_gb, disk_type = _detect_disk_bare_metal()
-    arch = platform.machine()
-    bios_vendor, bios_version, uefi = _detect_bios()
-    
+def _read_text(path: Path) -> str | None:
+    try:
+        return path.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return None
+
+
+def _default_runner(cmd: list[str]) -> subprocess.CompletedProcess[str] | None:
+    try:
+        return subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _detect_ram(
+    proc_root: Path,
+    sysfs_root: Path,
+    runner: Runner,
+) -> tuple[float, str, list[str]]:
+    errors: list[str] = []
+
+    # 1. /proc/meminfo: most reliable source when a kernel is running.
+    meminfo = _read_text(proc_root / "meminfo")
+    if meminfo:
+        for line in meminfo.splitlines():
+            if line.startswith("MemTotal:"):
+                try:
+                    kib = int(line.split()[1])
+                except (IndexError, ValueError):
+                    break
+                if kib > 0:
+                    return round(kib / 1024 / 1024, 2), "proc_meminfo", errors
+
+    # 2. sysfs memory blocks.  Do not return 0.0 here: fall through to the
+    #    next method when the block information is incomplete.
+    memory_dir = sysfs_root / "devices/system/memory"
+    block_size_text = _read_text(memory_dir / "block_size_bytes")
+    if block_size_text:
+        try:
+            block_size = int(block_size_text, 16)
+        except ValueError:
+            block_size = 0
+        if block_size > 0:
+            total_bytes = 0
+            for block in sorted(memory_dir.glob("memory[0-9]*")):
+                online = _read_text(block / "online")
+                if online == "0":
+                    continue
+                start_text = _read_text(block / "start_page")
+                end_text = _read_text(block / "end_page")
+                if not start_text or not end_text:
+                    continue
+                try:
+                    start = int(start_text)
+                    end = int(end_text)
+                except ValueError:
+                    continue
+                if end >= start:
+                    total_bytes += (end - start + 1) * block_size
+            if total_bytes > 0:
+                return round(total_bytes / 1024**3, 2), "sysfs", errors
+
+    # 3. dmidecode (requires root on most systems).
+    result = runner(["dmidecode", "-t", "memory"])
+    if result is not None and result.returncode == 0:
+        total_mb = 0.0
+        for line in result.stdout.splitlines():
+            if "Size:" not in line:
+                continue
+            if "No Module Installed" in line or "Unknown" in line:
+                continue
+            match = _SIZE_RE.search(line)
+            if not match:
+                continue
+            amount = float(match.group(1))
+            unit = match.group(2).upper()
+            if unit == "GB":
+                total_mb += amount * 1024
+            elif unit == "TB":
+                total_mb += amount * 1024 * 1024
+            else:
+                total_mb += amount
+        if total_mb > 0:
+            return round(total_mb / 1024, 2), "dmidecode", errors
+
+    errors.append("Não foi possível detectar a RAM (/proc, /sys e dmidecode falharam).")
+    return 0.0, "unknown", errors
+
+
+def _parse_cpuinfo(text: str) -> tuple[int, int, str]:
+    logical = 0
+    model = "unknown"
+    core_pairs: set[tuple[str, str]] = set()
+    cores_per_socket: dict[str, int] = {}
+
+    for block in re.split(r"\n\s*\n", text):
+        fields: dict[str, str] = {}
+        for line in block.splitlines():
+            if ":" not in line:
+                continue
+            key, value = line.split(":", 1)
+            fields[key.strip()] = value.strip()
+        if "processor" not in fields:
+            continue
+        logical += 1
+        model = fields.get("model name", model)
+        physical_id = fields.get("physical id")
+        core_id = fields.get("core id")
+        if physical_id is not None and core_id is not None:
+            core_pairs.add((physical_id, core_id))
+        if physical_id is not None and "cpu cores" in fields:
+            with contextlib.suppress(ValueError):
+                cores_per_socket[physical_id] = max(
+                    cores_per_socket.get(physical_id, 0),
+                    int(fields["cpu cores"]),
+                )
+
+    if core_pairs:
+        physical = len(core_pairs)
+    elif cores_per_socket:
+        physical = sum(cores_per_socket.values())
+    else:
+        physical = logical
+    return physical, logical, model
+
+
+def _detect_cpu(
+    proc_root: Path,
+    runner: Runner,
+) -> tuple[int, int, str, list[str]]:
+    errors: list[str] = []
+    cpuinfo = _read_text(proc_root / "cpuinfo")
+    if cpuinfo:
+        physical, logical, model = _parse_cpuinfo(cpuinfo)
+        if physical > 0:
+            return physical, logical or physical, model, errors
+
+    # lscpu -p=Core,Socket prints one "core,socket" pair per logical CPU.
+    result = runner(["lscpu", "-p=Core,Socket"])
+    if result is not None and result.returncode == 0:
+        pairs = {
+            line.strip()
+            for line in result.stdout.splitlines()
+            if line.strip() and not line.startswith("#")
+        }
+        if pairs:
+            logical = os.cpu_count() or len(pairs)
+            return len(pairs), logical, "unknown", errors
+
+    logical = os.cpu_count() or 0
+    if logical:
+        errors.append("Detecção de núcleos físicos indisponível; usando núcleos lógicos.")
+        return logical, logical, "unknown", errors
+
+    errors.append("Não foi possível detectar a CPU.")
+    return 0, 0, "unknown", errors
+
+
+def _iter_disks(sysfs_root: Path) -> list[DiskInfo]:
+    disks: list[DiskInfo] = []
+    block_dir = sysfs_root / "block"
+    if not block_dir.is_dir():
+        return disks
+
+    for entry in sorted(block_dir.iterdir()):
+        if not _BLOCK_DEVICE_RE.match(entry.name):
+            continue
+        size_text = _read_text(entry / "size")
+        if not size_text:
+            continue
+        try:
+            sectors = int(size_text)
+        except ValueError:
+            continue
+        if sectors <= 0:
+            continue
+        rotational_text = _read_text(entry / "queue/rotational")
+        rotational: bool | None
+        if rotational_text == "0":
+            rotational = False
+        elif rotational_text == "1":
+            rotational = True
+        else:
+            rotational = None
+        disks.append(
+            DiskInfo(
+                device=entry.name,
+                size_gb=round(sectors * 512 / 1024**3, 2),
+                rotational=rotational,
+                model=_read_text(entry / "device/model") or "unknown",
+            )
+        )
+    return disks
+
+
+def _detect_disk(
+    sysfs_root: Path,
+    disk_device: str | None,
+) -> tuple[float, str, list[DiskInfo], list[str]]:
+    errors: list[str] = []
+    disks = _iter_disks(sysfs_root)
+
+    if disk_device:
+        wanted = Path(disk_device).name
+        disks = [disk for disk in disks if disk.device == wanted]
+        if not disks:
+            errors.append(f"Disco '{disk_device}' não encontrado em {sysfs_root / 'block'}.")
+
+    if not disks:
+        if not errors:
+            errors.append("Nenhum disco detectado em /sys/block.")
+        return 0.0, "unknown", [], errors
+
+    disks.sort(key=lambda disk: disk.size_gb, reverse=True)
+    total_gb = round(sum(disk.size_gb for disk in disks), 2)
+    if any(disk.rotational is False for disk in disks):
+        disk_type = "SSD"
+    elif any(disk.rotational is True for disk in disks):
+        disk_type = "HDD"
+    else:
+        disk_type = "unknown"
+    return total_gb, disk_type, disks, errors
+
+
+def _detect_uefi(sysfs_root: Path, runner: Runner) -> bool:
+    if (sysfs_root / "firmware/efi").is_dir():
+        return True
+    if sysfs_root == Path("/sys") and Path("/sys/firmware/efi").is_dir():
+        return True
+    result = runner(["dmidecode", "-t", "0"])
+    if result is not None and result.returncode == 0:
+        return "UEFI" in result.stdout.upper()
+    return False
+
+
+def _detect_bios(runner: Runner) -> tuple[str, str, list[str]]:
+    errors: list[str] = []
+    result = runner(["dmidecode", "-t", "bios"])
+    if result is None or result.returncode != 0:
+        errors.append("dmidecode indisponível ou sem permissão; BIOS/UEFI não detalhados.")
+        return "unknown", "unknown", errors
+
+    vendor = "unknown"
+    version = "unknown"
+    for line in result.stdout.splitlines():
+        if line.strip().startswith("Vendor:"):
+            vendor = line.split(":", 1)[1].strip()
+        elif line.strip().startswith("Version:"):
+            version = line.split(":", 1)[1].strip()
+    return vendor, version, errors
+
+
+def detect_hardware(
+    *,
+    proc_root: Path = Path("/proc"),
+    sysfs_root: Path = Path("/sys"),
+    disk_device: str | None = None,
+    runner: Runner = _default_runner,
+) -> HardwareSpec:
+    """Detect hardware using the real system by default.
+
+    All paths and the command runner can be replaced in tests.
+    """
+
+    errors: list[str] = []
+    ram_gb, ram_source, ram_errors = _detect_ram(proc_root, sysfs_root, runner)
+    errors.extend(ram_errors)
+
+    cpu_cores, cpu_logical, cpu_model, cpu_errors = _detect_cpu(proc_root, runner)
+    errors.extend(cpu_errors)
+
+    disk_gb, disk_type, disks, disk_errors = _detect_disk(sysfs_root, disk_device)
+    errors.extend(disk_errors)
+
+    uefi = _detect_uefi(sysfs_root, runner)
+    bios_vendor, bios_version, bios_errors = _detect_bios(runner)
+    errors.extend(bios_errors)
+
     return HardwareSpec(
         ram_gb=ram_gb,
+        ram_source=ram_source,
         cpu_cores=cpu_cores,
+        cpu_logical=cpu_logical,
         cpu_model=cpu_model,
         disk_gb=disk_gb,
         disk_type=disk_type,
-        architecture=arch,
+        disks=disks,
+        architecture=platform.machine(),
         bios_vendor=bios_vendor,
         bios_version=bios_version,
-        uefi=uefi
+        uefi=uefi,
+        errors=errors,
     )
-
-
-def _detect_ram_bare_metal() -> float:
-    """Detecta RAM via /sys ou dmesg"""
-    # Método 1: via sysfs (mais preciso)
-    try:
-        meminfo = Path("/sys/devices/system/memory/memory0")
-        if meminfo.exists():
-            mem_total = 0
-            for mem_region in Path("/sys/devices/system/memory").glob("memory*"):
-                if (mem_region / "end_page").exists():
-                    end_path = mem_region / "end_page"
-                    start_path = mem_region / "start_page"
-                    if end_path.exists() and start_path.exists():
-                        end = int(end_path.read_text().strip())
-                        start = int(start_path.read_text().strip())
-                        mem_total += (end - start + 1) * 4  # 4KB pages
-            return round(mem_total / (1024**2), 2)  # GB
-    except:
-        pass
-    
-    # Método 2: via /proc/meminfo (requer kernel bootado)
-    try:
-        with open("/proc/meminfo") as f:
-            for line in f:
-                if line.startswith("MemTotal:"):
-                    return round(int(line.split()[1]) / (1024**2), 2)
-    except:
-        pass
-    
-    # Método 3: via dmidecode (requer root)
-    try:
-        result = subprocess.run(
-            ["dmidecode", "-t", "memory"],
-            capture_output=True, text=True, timeout=5
-        )
-        if result.returncode == 0:
-            total = 0
-            for line in result.stdout.split("\n"):
-                if "Size:" in line and "No Module Installed" not in line:
-                    size_str = line.split(":")[1].strip().split()[0]
-                    if "GB" in size_str:
-                        total += float(size_str.replace("GB", ""))
-                    elif "MB" in size_str:
-                        total += float(size_str.replace("MB", "")) / 1024
-            return round(total, 2) if total > 0 else 0
-    except:
-        pass
-    
-    return 0.0
-
-
-def _detect_cpu_bare_metal() -> tuple[int, str]:
-    """Detecta CPU via /proc/cpuinfo ou lscpu"""
-    cores = 0
-    model = "unknown"
-    
-    # Método 1: /proc/cpuinfo
-    try:
-        with open("/proc/cpuinfo") as f:
-            content = f.read()
-            cores = content.count("processor")
-            for line in content.split("\n"):
-                if line.startswith("model name"):
-                    model = line.split(":")[1].strip()
-                    break
-    except:
-        pass
-    
-    # Método 2: lscpu
-    if cores == 0:
-        try:
-            result = subprocess.run(["lscpu"], capture_output=True, text=True, timeout=5)
-            if result.returncode == 0:
-                for line in result.stdout.split("\n"):
-                    if "CPU(s):" in line:
-                        cores = int(line.split(":")[1].strip())
-                    elif "Model name:" in line:
-                        model = line.split(":")[1].strip()
-        except:
-            pass
-    
-    # Método 3: /sys/devices
-    if cores == 0:
-        try:
-            cpu_path = Path("/sys/devices/system/cpu")
-            if cpu_path.exists():
-                cores = len(list(cpu_path.glob("cpu[0-9]*")))
-        except:
-            pass
-    
-    return cores, model
-
-
-def _detect_disk_bare_metal() -> tuple[float, str]:
-    """Detecta disco via /sys/block"""
-    total_gb = 0.0
-    disk_type = "unknown"
-    
-    try:
-        for disk in Path("/sys/block").glob("sd*"):
-            if disk.exists():
-                # Tamanho em setores (512 bytes each)
-                size_path = disk / "size"
-                if size_path.exists():
-                    sectors = int(size_path.read_text().strip())
-                    gb = sectors * 512 / (1024**3)
-                    total_gb += gb
-                
-                # Tipo de disco (SSD/HDD)
-                queue_path = disk / "queue/rotational"
-                if queue_path.exists():
-                    rotational = queue_path.read_text().strip()
-                    if rotational == "0":
-                        disk_type = "SSD"
-                    elif rotational == "1":
-                        disk_type = "HDD"
-    except:
-        pass
-    
-    return round(total_gb, 2), disk_type
-
-
-def _detect_bios() -> tuple[str, str, bool]:
-    """Detecta info do BIOS/UEFI"""
-    try:
-        result = subprocess.run(
-            ["dmidecode", "-t", "bios"],
-            capture_output=True, text=True, timeout=5
-        )
-        if result.returncode == 0:
-            vendor = "unknown"
-            version = "unknown"
-            uefi = False
-            
-            for line in result.stdout.split("\n"):
-                if "Vendor:" in line:
-                    vendor = line.split(":")[1].strip()
-                elif "Version:" in line:
-                    version = line.split(":")[1].strip()
-                elif "UEFI" in line or "efi" in line.lower():
-                    uefi = True
-            
-            return vendor, version, uefi
-    except:
-        pass
-    
-    return "unknown", "unknown", False
-
-
-# Constantes de requisitos mínimos
-MIN_RAM_GB = 8
-MIN_CPU_CORES = 2
-MIN_DISK_GB = 20
-MIN_DISK_TYPE = "HDD"  # HDD aceito, SSD preferido
-
-
-def validate_for_install(spec: HardwareSpec) -> dict:
-    """Valida se hardware suporta instalação do SO"""
-    
-    checks = {
-        "ram": spec.ram_gb >= MIN_RAM_GB,
-        "cpu": spec.cpu_cores >= MIN_CPU_CORES,
-        "disk": spec.disk_gb >= MIN_DISK_GB,
-        "disk_type": spec.disk_type in ("SSD", "HDD"),
-        "architecture": spec.architecture in ("x86_64", "AMD64", "aarch64"),
-        "uefi": spec.uefi  # Recomendado, mas não obrigatório
-    }
-    
-    score = sum(checks.values()) / len(checks) * 100
-    
-    return {
-        "hardware": spec.__dict__,
-        "checks": checks,
-        "score": round(score, 1),
-        "valid": score >= 50,  # 50% de checks passados
-        "recommendations": _generate_recommendations(spec, checks)
-    }
-
-
-def _generate_recommendations(spec: HardwareSpec, checks: dict) -> list:
-    """Gera recomendações baseadas na validação"""
-    recs = []
-    
-    if not checks["ram"]:
-        recs.append(f"RAM insuficiente ({spec.ram_gb}GB). Mínimo: {MIN_RAM_GB}GB")
-    
-    if not checks["cpu"]:
-        recs.append(f"CPU insuficiente ({spec.cpu_cores} núcleos). Mínimo: {MIN_CPU_CORES} núcleos")
-    
-    if not checks["disk"]:
-        recs.append(f"Espaço em disco insuficiente ({spec.disk_gb}GB). Mínimo: {MIN_DISK_GB}GB")
-    
-    if not checks["architecture"]:
-        recs.append(f"Arquitetura não suportada: {spec.architecture}")
-    
-    if not checks["uefi"]:
-        recs.append("BIOS detectado. UEFI recomendado para UEFI Boot")
-    
-    return recs
