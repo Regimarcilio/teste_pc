@@ -1,2 +1,2 @@
 # Runtime dependency (the PyInstaller build bundles this version).
-psutil==7.0.0
+psutil==7.2.2
